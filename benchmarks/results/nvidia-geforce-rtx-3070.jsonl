@@ -1,0 +1,31 @@
+{"gpu": "NVIDIA GeForce RTX 3070", "platform": "Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.35", "torch": "2.12.0+cu130", "triton": "3.7.0", "transformers": "5.20.2", "torchao": "0.18.0"}
+{"engine": "sdpa", "weights": "int4", "context": 512, "ms": 6.965, "mean_abs_logit_diff": 0.0, "different_tokens": 0, "steps": 64, "largest_margin_where_different": 0}
+{"engine": "pack_gqa", "weights": "int4", "context": 512, "ms": 6.504, "mean_abs_logit_diff": 0.02645, "different_tokens": 0, "steps": 64, "largest_margin_where_different": 0}
+{"engine": "pack_gqa+graph", "weights": "int4", "context": 512, "ms": 4.624, "mean_abs_logit_diff": 0.02645, "different_tokens": 0, "steps": 64, "largest_margin_where_different": 0}
+{"engine": "triton+graph", "weights": "int4", "context": 512, "ms": 3.797, "mean_abs_logit_diff": 0.02661, "different_tokens": 2, "steps": 64, "largest_margin_where_different": 0.0}
+{"engine": "llama.cpp", "weights": "Q4_0", "context": 512, "ms": 3.798, "commit": "0b144e8"}
+{"engine": "sdpa", "weights": "fp16", "context": 512, "ms": 12.003, "mean_abs_logit_diff": 0.0, "different_tokens": 0, "steps": 64, "largest_margin_where_different": 0}
+{"engine": "pack_gqa", "weights": "fp16", "context": 512, "ms": 11.724, "mean_abs_logit_diff": 0.00319, "different_tokens": 0, "steps": 64, "largest_margin_where_different": 0}
+{"engine": "pack_gqa+graph", "weights": "fp16", "context": 512, "ms": 10.894, "mean_abs_logit_diff": 0.00319, "different_tokens": 0, "steps": 64, "largest_margin_where_different": 0}
+{"engine": "triton+graph", "weights": "fp16", "context": 512, "ms": 9.53, "mean_abs_logit_diff": 0.00323, "different_tokens": 0, "steps": 64, "largest_margin_where_different": 0}
+{"engine": "llama.cpp", "weights": "F16", "context": 512, "ms": 9.596, "commit": "0b144e8"}
+{"engine": "sdpa", "weights": "int4", "context": 2048, "ms": 10.945, "mean_abs_logit_diff": 0.0, "different_tokens": 0, "steps": 64, "largest_margin_where_different": 0}
+{"engine": "pack_gqa", "weights": "int4", "context": 2048, "ms": 9.282, "mean_abs_logit_diff": 0.02927, "different_tokens": 0, "steps": 64, "largest_margin_where_different": 0}
+{"engine": "pack_gqa+graph", "weights": "int4", "context": 2048, "ms": 7.344, "mean_abs_logit_diff": 0.02927, "different_tokens": 0, "steps": 64, "largest_margin_where_different": 0}
+{"engine": "triton+graph", "weights": "int4", "context": 2048, "ms": 4.477, "mean_abs_logit_diff": 0.03143, "different_tokens": 0, "steps": 64, "largest_margin_where_different": 0}
+{"engine": "llama.cpp", "weights": "Q4_0", "context": 2048, "ms": 4.313, "commit": "0b144e8"}
+{"engine": "sdpa", "weights": "fp16", "context": 2048, "ms": 15.871, "mean_abs_logit_diff": 0.0, "different_tokens": 0, "steps": 64, "largest_margin_where_different": 0}
+{"engine": "pack_gqa", "weights": "fp16", "context": 2048, "ms": 14.286, "mean_abs_logit_diff": 0.00319, "different_tokens": 1, "steps": 64, "largest_margin_where_different": 0.0156}
+{"engine": "pack_gqa+graph", "weights": "fp16", "context": 2048, "ms": 13.131, "mean_abs_logit_diff": 0.00319, "different_tokens": 1, "steps": 64, "largest_margin_where_different": 0.0156}
+{"engine": "triton+graph", "weights": "fp16", "context": 2048, "ms": 10.204, "mean_abs_logit_diff": 0.00314, "different_tokens": 0, "steps": 64, "largest_margin_where_different": 0}
+{"engine": "llama.cpp", "weights": "F16", "context": 2048, "ms": 10.144, "commit": "0b144e8"}
+{"engine": "sdpa", "weights": "int4", "context": 6144, "ms": 22.728, "mean_abs_logit_diff": 0.0, "different_tokens": 0, "steps": 64, "largest_margin_where_different": 0}
+{"engine": "pack_gqa", "weights": "int4", "context": 6144, "ms": 16.901, "mean_abs_logit_diff": 0.03029, "different_tokens": 1, "steps": 64, "largest_margin_where_different": 0.125}
+{"engine": "pack_gqa+graph", "weights": "int4", "context": 6144, "ms": 14.745, "mean_abs_logit_diff": 0.03029, "different_tokens": 1, "steps": 64, "largest_margin_where_different": 0.125}
+{"engine": "triton+graph", "weights": "int4", "context": 6144, "ms": 5.756, "mean_abs_logit_diff": 0.02769, "different_tokens": 2, "steps": 64, "largest_margin_where_different": 0.125}
+{"engine": "llama.cpp", "weights": "Q4_0", "context": 6144, "ms": 5.626, "commit": "0b144e8"}
+{"engine": "sdpa", "weights": "fp16", "context": 6144, "ms": 27.542, "mean_abs_logit_diff": 0.0, "different_tokens": 0, "steps": 64, "largest_margin_where_different": 0}
+{"engine": "pack_gqa", "weights": "fp16", "context": 6144, "ms": 21.752, "mean_abs_logit_diff": 0.00354, "different_tokens": 0, "steps": 64, "largest_margin_where_different": 0}
+{"engine": "pack_gqa+graph", "weights": "fp16", "context": 6144, "ms": 20.513, "mean_abs_logit_diff": 0.00354, "different_tokens": 0, "steps": 64, "largest_margin_where_different": 0}
+{"engine": "triton+graph", "weights": "fp16", "context": 6144, "ms": 11.411, "mean_abs_logit_diff": 0.00373, "different_tokens": 0, "steps": 64, "largest_margin_where_different": 0}
+{"engine": "llama.cpp", "weights": "F16", "context": 6144, "ms": 11.413, "commit": "0b144e8"}

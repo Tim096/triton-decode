@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "triton-decode"
+version = "0.1.0"
+description = "Single-token GQA attention in Triton and a whole-step CUDA graph for Hugging Face decode"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+authors = [{ name = "Hung-Kuan Tseng", email = "tseng.tim096@gmail.com" }]
+requires-python = ">=3.10"
+dependencies = ["torch>=2.12", "triton>=3.7", "transformers>=5.20"]
+
+[project.optional-dependencies]
+int4 = ["torchao>=0.18"]
+test = ["pytest"]
+
+[tool.setuptools]
+packages = ["triton_decode"]
