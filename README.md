@@ -1,29 +1,52 @@
 # triton-decode
 
-Greedy decoding for Hugging Face models with a single-token attention kernel written in Triton.
+Greedy decoding for Hugging Face causal LMs with custom Triton split-KV GQA attention kernels, symmetric INT8 KV cache quantization, paged batched decoding, and whole-step CUDA graphs.
 
-Qwen3-1.7B, batch size 1, RTX 3070, milliseconds per output token:
+## Single-sequence decode
 
-| weights | context | transformers 5.20 | transformers main | triton-decode | llama.cpp |
-|---|---|---|---|---|---|
-| int4 | 512 | 6.96 | 6.50 | 3.80 | 3.80 |
-| int4 | 2048 | 10.95 | 9.28 | 4.48 | 4.31 |
-| int4 | 6144 | 22.73 | 16.90 | 5.76 | 5.63 |
-| fp16 | 512 | 12.00 | 11.72 | 9.53 | 9.60 |
-| fp16 | 2048 | 15.87 | 14.29 | 10.20 | 10.14 |
-| fp16 | 6144 | 27.54 | 21.75 | 11.41 | 11.41 |
+Qwen3-1.7B, batch size 1, RTX 3070 8 GB (WSL2, PyTorch 2.14.1, Triton 3.8.0, transformers 5.20.2, torchao 0.18.0), milliseconds per output token (median of 64 steps x 3 repeats; same-session `llama.cpp` with `-fa 1`):
 
-Both transformers columns use `StaticCache` and `torch.compile(mode="reduce-overhead")`. "main" is the attention change from [#49743](https://github.com/huggingface/transformers/pull/49743), which is merged but not in 5.20. The int4 formats are not the same: torchao stores a scale and a zero point for every 32 weights, llama.cpp's Q4_0 only a scale, so it reads about 10% fewer bytes. I compared speed, not output quality.
+| weights | context | llama.cpp (F16 KV) | triton-decode (FP16 KV) | triton-decode (INT8 KV) | INT8 KV VRAM saved | INT8 diff tokens / 64 |
+|---|---:|---:|---:|---:|---:|---:|
+| int4 / Q4_0 | 512 | 4.03 | 3.60 | **3.59** | — | 4 |
+| int4 / Q4_0 | 2048 | 4.58 | 4.04 | **3.84** | 76 MB | 1 |
+| int4 / Q4_0 | 6144 | 6.02 | 5.28 | **4.55** | 297 MB | 1 |
+| int4 / Q4_0 | 12288 | 7.87 | 7.40 | **5.52** | 627 MB | 1 |
+| fp16 / F16 | 512 | 10.22 | 9.83 | **9.81** | — | 3 |
+| fp16 / F16 | 2048 | 10.70 | 10.33 | **10.09** | 75 MB | 2 |
+| fp16 / F16 | 6144 | 12.18 | 11.54 | **10.76** | 299 MB | 1 |
+| fp16 / F16 | 12288 | 14.05 | — | **11.74** | 4.65 GB peak | — |
 
-## Where the time went
+The int4 formats are not the same: torchao stores a scale and zero point per 32 weights, while `llama.cpp` Q4_0 stores only a scale.
 
-With 6144 tokens in the cache, attention took 18.3 of the 21.7 ms the GPU was busy per token. The cache is about 700 MB, which this card can read in 1.8 ms.
+## Batched paged decode
 
-PyTorch hands a single query token to a kernel meant for long queries, and transformers 5.20 first copies the keys and values once per query head in the group. The kernel in [attention.py](triton_decode/attention.py) splits the cache along its length instead. Each chunk of 64 keys computes a partial softmax for all query heads that share the KV head, and a second kernel merges the chunks. All 28 layers together take 2.0 ms.
+Qwen3-1.7B (int4 weights), context ~1024 (variable-length prompts, `block_size=16`), RTX 3070 8 GB:
 
-That left about 3.7 ms per token in which the GPU was idle, waiting for the CPU to get through the `torch.compile` wrappers. [decoder.py](triton_decode/decoder.py) records the compiled forward pass into one CUDA graph and replays it for each token. The grid covers the whole static cache and unused chunks exit after reading their mask, so the graph is recorded once and works for any prompt that fits.
+| batch size | paged FP16 KV (ms/step) | paged FP16 KV (tok/s) | FP16 peak VRAM | paged INT8 KV (ms/step) | paged INT8 KV (tok/s) | INT8 peak VRAM |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 4.02 | 249.0 | 1840 MB | 4.13 | 242.0 | 1786 MB |
+| 2 | 4.34 | 460.5 | 1954 MB | 4.45 | 449.7 | 1840 MB |
+| 4 | 5.11 | 782.3 | 2189 MB | **4.98** | **803.9** | 1958 MB |
+| 8 | 7.51 | 1,065.5 | 2662 MB | **6.66** | **1,200.5** | 2199 MB |
+| 16 | 12.36 | 1,294.8 | 3626 MB | **10.59** | **1,511.2** | **2682 MB** |
 
-I left the int4 matmul alone. torchao's kernel needs 3.0 ms and reading the weights alone takes 2.7.
+## Kernel roofline
+
+Single-layer decode attention (`H=16, KV=8, D=128`, `max_len=8192`, FP16 query) on RTX 3070 (measured streaming bandwidth peak: 413 GB/s):
+
+| context | mask FP16 (us) | causal early-exit FP16 (us / GB/s) | INT8 Tensor-Core (us / GB/s) | paged FP16 (`B=16`, us) | paged INT8 (`B=16`, us) |
+|---:|---:|---:|---:|---:|---:|
+| 512 | 19.1 | 17.9 (117 GB/s) | **15.6** (68 GB/s) | 19.9 | 37.6 |
+| 2048 | 65.3 | 39.8 (211 GB/s) | **23.1** (184 GB/s) | 32.7 | 31.8 |
+| 6144 | 82.3 | 76.4 (329 GB/s, 80% peak) | **49.5** (258 GB/s) | 81.4 | 63.0 |
+| 8192 | 113.3 | 103.2 (325 GB/s, 79% peak) | **64.7** (263 GB/s) | 109.2 | 78.3 |
+
+## Design
+
+- **Causal `seq_len` early-exit (`attention.py`)**: Reads the active length from a static-address GPU scalar instead of scanning a boolean mask. Inactive splits return immediately with zero global reads or writes, and the merge kernel only loops over active splits.
+- **Per-token, per-KV-head symmetric INT8 KV (`int8_cache.py`)**: A single fused Triton kernel quantizes and stores new K/V tokens in-place (`int8` + one `fp16` scale per `(kv_head, token)`, 1.56% metadata overhead at `head_dim=128`, ~49% smaller KV footprint). Inside the attention kernel, scales are folded into the `O(C)` attention scores and normalized softmax weights so the `O(C*D)` matmuls run directly on Tensor Cores (`int8 -> fp16/bf16`) without materializing dequantized K/V tiles.
+- **Paged KV cache & CUDA graph buckets (`paged_cache.py`, `decoder.py`)**: A `BlockManager` allocates fixed-size physical blocks (`block_size=16`) per sequence so variable-length prompts share a single KV pool with no left-padding. `BatchedDecoder` captures one whole-step CUDA graph per batch bucket via `torch.library.custom_op` and replays it with static-address `slot_mapping`, `block_tables`, and `context_lens`.
 
 ## Usage
 
@@ -32,37 +55,36 @@ pip install -e ".[int4]"
 python examples/generate.py --int4 --prompt "Explain what a KV cache is."
 ```
 
+Single-sequence decoding (FP16 or INT8 KV cache):
+
 ```python
 from triton_decode import Decoder
 
-decoder = Decoder(model, max_len=8192)
+decoder = Decoder(model, max_len=8192, kv_cache="int8")  # or "fp16"
 for token in decoder.generate(input_ids, max_new_tokens=200, eos_token_id=tokenizer.eos_token_id):
     ...
 ```
 
-`decoder.prefill(ids)` and `decoder.step(token)` return logits if you want to sample yourself. To use only the attention kernel, call `triton_decode.register()` and load the model with `attn_implementation="triton_decode"`.
+Batched paged decoding with variable-length prompts:
 
-It handles one sequence at a time, in fp16 or bf16, for models that go through the transformers attention interface and have no sliding window layers. I have only run it on Qwen3. Prefill still goes through PyTorch's SDPA.
+```python
+from triton_decode import BatchedDecoder
 
-## Checking the output
+decoder = BatchedDecoder(model, max_batch_size=8, max_seq_len=2048, block_size=16, kv_cache="int8")
+outputs = decoder.generate([prompt_1, prompt_2, prompt_3], max_new_tokens=128, eos_token_id=tokenizer.eos_token_id)
+```
+
+Supported model architectures (verified via `transformers` `AttentionInterface`, no sliding-window layers): Qwen3, Llama, Mistral (non-sliding), and Qwen2, in `fp16` or `bf16`. Prefill uses PyTorch SDPA.
+
+## Testing & benchmarks
 
 ```bash
 pip install -e ".[test]"
 pytest
+python benchmarks/batched_and_roofline.py
 ```
 
-The tests compare the kernel with float64 attention over different lengths, head counts and masks, and the decoder with a full forward pass on a small random model. They need a GPU but no download.
-
-In the benchmark every variant is fed the same 64 tokens. The logits differ from plain SDPA by as much as the transformers main version does (0.028 against 0.030 on average for int4 at 6144). In that run the most likely token differed at two of the 64 steps. At one the top two were tied, at the other they were 0.125 apart, which is one bf16 step at that size.
-
-## Running the benchmark
-
-```bash
-benchmarks/run.sh path/to/Qwen3-1.7B prompt.txt
-benchmarks/run.sh path/to/Qwen3-1.7B prompt.txt path/to/llama-bench f16.gguf q4_0.gguf
-```
-
-The prompt file needs at least 6144 tokens. I used [LangRef.md](https://github.com/llvm/llvm-project/blob/main/mlir/docs/LangRef.md) from MLIR. The time per token includes choosing the next token and copying it to the CPU, and the numbers are medians. The table above is from [nvidia-geforce-rtx-3070.jsonl](benchmarks/results/nvidia-geforce-rtx-3070.jsonl): PyTorch 2.12, Triton 3.7, torchao 0.18, llama.cpp 0b144e8 with flash attention on, under WSL2.
+`pytest` runs 546 tests checking arbitrary-mask FP16/BF16 attention, causal `seq_len` early-exit, INT8 quantization and attention accuracy, `BlockManager`, randomized non-contiguous paged attention (FP16 and INT8), end-to-end `Decoder` and `BatchedDecoder`, and all four model architectures against float64 / full-forward SDPA references.
 
 ## License
 
