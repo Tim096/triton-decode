@@ -392,6 +392,25 @@ def attention_forward(module, query, key, value, attention_mask, dropout=0.0, sc
     triton_cache = kwargs.get("triton_cache")
     scale = scaling if scaling is not None else query.shape[-1] ** -0.5
 
+    # Speculative short-query verify path (1 < K <= 16, batch 1)
+    if (
+        1 < query.shape[2] <= 16
+        and query.shape[0] == 1
+        and query.dtype in (torch.float16, torch.bfloat16)
+        and triton_cache is not None
+        and getattr(triton_cache, "_speculative_verify", False)
+    ):
+        layer = triton_cache.layers[module.layer_idx]
+        from .speculative import verify_attention_causal, verify_attention_int8
+        if getattr(triton_cache, "_is_int8_static_cache", False):
+            out = verify_attention_int8(
+                query, layer.k_int8, layer.v_int8, layer.k_scales, layer.v_scales,
+                layer.cumulative_length, scale,
+            )
+        else:
+            out = verify_attention_causal(query, key, value, layer.cumulative_length, scale)
+        return out.transpose(1, 2).contiguous(), None
+
     if query.shape[2] == 1 and query.dtype in (torch.float16, torch.bfloat16) and triton_cache is not None:
         layer = triton_cache.layers[module.layer_idx]
         if getattr(triton_cache, "_is_paged_kv_cache", False):

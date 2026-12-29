@@ -31,6 +31,24 @@ Qwen3-1.7B (int4 weights), context ~1024 (variable-length prompts, `block_size=1
 | 8 | 7.51 | 1,065.5 | 2662 MB | **6.66** | **1,200.5** | 2199 MB |
 | 16 | 12.36 | 1,294.8 | 3626 MB | **10.59** | **1,511.2** | **2682 MB** |
 
+## Speculative decoding
+
+A single-step verify kernel (`verify_attention_causal` / `verify_attention_int8`) packs all `G * K` queries sharing a KV head into one Tensor-Core tile (`2 * 5 = 10 <= 16` for Qwen3-1.7B at `K=5`), so verifying 5 tokens reads the exact same KV bytes as decoding 1 token:
+
+Single-layer INT8 verify attention (`H=16, KV=8, D=128, ctx=6144`, RTX 3070):
+- `K=1`: 55.9 us (28 layers: 1.57 ms)
+- `K=5`: **57.4 us** (28 layers: **1.61 ms**, +2.7% for 5x tokens)
+- `K=8`: 65.7 us (28 layers: 1.84 ms)
+
+End-to-end Qwen3-1.7B (int4 weights + INT8 KV, zero-VRAM `NgramDrafter`, `num_speculative_tokens=5`, 160 generated tokens):
+
+| workload | prompt len | Decoder (`K=1`) | SpeculativeDecoder (`K=6`) | speedup | mean tok/step | acceptance |
+|---|---:|---:|---:|---:|---:|---:|
+| Code edit / RAG | 651 | 169.4 tok/s | **378.9 tok/s** | **2.24x** | 3.53 | 51.6% |
+| Open-ended QA | 35 | 224.0 tok/s | **246.0 tok/s** | **1.10x** | 1.26 | 5.2% |
+
+Code edit / RAG matched the baseline token-for-token (160/160 exact match). On open-ended QA under `bf16` + `int4`, the `M=6` GEMM and `M=1` GEMV paths can differ by a bf16 ULP on near-tied logits, occasionally diverging on greedy argmax.
+
 ## Kernel roofline
 
 Single-layer decode attention (`H=16, KV=8, D=128`, `max_len=8192`, FP16 query) on RTX 3070 (measured streaming bandwidth peak: 413 GB/s):
@@ -74,6 +92,16 @@ decoder = BatchedDecoder(model, max_batch_size=8, max_seq_len=2048, block_size=1
 outputs = decoder.generate([prompt_1, prompt_2, prompt_3], max_new_tokens=128, eos_token_id=tokenizer.eos_token_id)
 ```
 
+Speculative decoding (zero-VRAM prompt lookup or custom/small draft model):
+
+```python
+from triton_decode import SpeculativeDecoder
+
+decoder = SpeculativeDecoder(model, max_len=8192, num_speculative_tokens=4, kv_cache="int8")
+for token in decoder.generate(input_ids, max_new_tokens=200, eos_token_id=tokenizer.eos_token_id):
+    ...
+```
+
 Supported model architectures (verified via `transformers` `AttentionInterface`, no sliding-window layers): Qwen3, Llama, Mistral (non-sliding), and Qwen2, in `fp16` or `bf16`. Prefill uses PyTorch SDPA.
 
 ## Testing & benchmarks
@@ -82,9 +110,10 @@ Supported model architectures (verified via `transformers` `AttentionInterface`,
 pip install -e ".[test]"
 pytest
 python benchmarks/batched_and_roofline.py
+python benchmarks/speculative.py
 ```
 
-`pytest` runs 546 tests checking arbitrary-mask FP16/BF16 attention, causal `seq_len` early-exit, INT8 quantization and attention accuracy, `BlockManager`, randomized non-contiguous paged attention (FP16 and INT8), end-to-end `Decoder` and `BatchedDecoder`, and all four model architectures against float64 / full-forward SDPA references.
+`pytest` runs 844 tests checking arbitrary-mask FP16/BF16 attention, causal `seq_len` early-exit, INT8 quantization and attention accuracy, `BlockManager`, randomized non-contiguous paged attention (FP16 and INT8), end-to-end `Decoder` and `BatchedDecoder`, and all four model architectures against float64 / full-forward SDPA references.
 
 ## License
 
