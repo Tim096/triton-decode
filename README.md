@@ -4,6 +4,8 @@ LLM decoding engine for Hugging Face causal LMs written in Triton + PyTorch: spl
 
 ## Single-sequence decode (Qwen3-1.7B, RTX 3070 8 GB)
 
+![Single-sequence decode latency and attention kernel scaling on RTX 3070 8 GB](assets/single_seq_latency.png)
+
 PyTorch 2.14.1, Triton 3.8.0, transformers 5.20.2, torchao 0.18.0, WSL2. Milliseconds per output token (median; same-session `llama.cpp` with `-fa 1`):
 
 | weights | context | llama.cpp (F16 KV) | triton-decode FP16 KV | triton-decode INT8 KV | triton-decode INT4-g32 KV |
@@ -30,6 +32,8 @@ RTX 3070 8 GB, FP16 weights, verified end-to-end without model modifications:
 | `BatchedDecoder` Paged INT8 (`B=8`) | 1024 | 7.06 ms/step | **1,133.8 tok/s** | 2.30 GB | — |
 
 ## Batched paged decode & continuous batching (Qwen3-1.7B int4)
+
+![Batched paged decode, speculative decoding, and continuous batching on RTX 3070 8 GB](assets/throughput_and_speculative.png)
 
 Static batch (`BatchedDecoder`, ctx ~1024, `block_size=16`, variable-length prompts):
 
