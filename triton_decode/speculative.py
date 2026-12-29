@@ -307,6 +307,31 @@ def verify_attention_int8(q, k_int8, v_int8, k_scales, v_scales, total_len, scal
 # 2. Drafters (Zero-VRAM N-gram / Prompt Lookup & Draft-Model)
 # ---------------------------------------------------------------------------
 
+
+def _logits_to_probs(
+    logits: torch.Tensor, temperature: float, top_p: float = 1.0, top_k: int = 0
+) -> torch.Tensor:
+    """Convert `[..., vocab]` logits to filtered probability distribution in float32."""
+    scaled = logits.float() / temperature
+    if top_k > 0 and top_k < scaled.shape[-1]:
+        kth = torch.topk(scaled, top_k, dim=-1).values[..., -1:]
+        scaled = scaled.masked_fill(scaled < kth, float("-inf"))
+    if 0.0 < top_p < 1.0:
+        sorted_logits, sorted_idx = torch.sort(scaled, descending=True, dim=-1)
+        cumprobs = torch.cumsum(torch.softmax(sorted_logits, dim=-1), dim=-1)
+        remove = cumprobs > top_p
+        # Always keep at least the top-1 token
+        remove[..., 1:] = remove[..., :-1].clone()
+        remove[..., 0] = False
+        sorted_logits = sorted_logits.masked_fill(remove, float("-inf"))
+        scaled = torch.empty_like(scaled).scatter_(-1, sorted_idx, sorted_logits)
+    return torch.softmax(scaled, dim=-1)
+
+
+def _sample_categorical(probs: torch.Tensor, generator: torch.Generator | None = None) -> int:
+    return int(torch.multinomial(probs, num_samples=1, generator=generator).item())
+
+
 class NgramDrafter:
     """Zero-VRAM prompt-lookup / n-gram drafter (searches most recent matching suffix)."""
 
@@ -361,13 +386,30 @@ class ModelDrafter:
         self._last_confirmed = first_token
 
     def draft(self, num_tokens: int) -> list[int]:
-        # Roll back to confirmed prefix before drafting (handles partial acceptance)
         tok = self._last_confirmed
         drafts = []
         for _ in range(num_tokens):
             tok = self.decoder.step(tok).argmax(-1).item()
             drafts.append(tok)
         return drafts
+
+    def draft_with_probs(
+        self,
+        num_tokens: int,
+        temperature: float,
+        top_p: float = 1.0,
+        top_k: int = 0,
+        generator: torch.Generator | None = None,
+    ) -> tuple[list[int], list[torch.Tensor]]:
+        tok = self._last_confirmed
+        drafts, q_dists = [], []
+        for _ in range(num_tokens):
+            logits = self.decoder.step(tok)[0]
+            probs = _logits_to_probs(logits, temperature, top_p=top_p, top_k=top_k)
+            tok = _sample_categorical(probs, generator=generator)
+            drafts.append(tok)
+            q_dists.append(probs)
+        return drafts, q_dists
 
     def sync_accepted(self, accepted_len: int, bonus_token: int, last_draft: int | None = None) -> None:
         """Align draft KV cache length with target's accepted prefix."""
@@ -539,9 +581,94 @@ class SpeculativeDecoder:
         return emitted, accepted
 
     @torch.no_grad()
-    def generate(self, input_ids: torch.Tensor, max_new_tokens: int, eos_token_id: int | None = None):
-        """Yield greedily chosen token ids using speculative verify + in-place rollback."""
-        first_tok = self.prefill(input_ids).argmax(-1).item()
+    def sample_verify_step(
+        self,
+        confirmed_token: int,
+        draft_tokens: list[int],
+        draft_probs: list[torch.Tensor] | None = None,
+        temperature: float = 1.0,
+        top_p: float = 1.0,
+        top_k: int = 0,
+        generator: torch.Generator | None = None,
+    ) -> tuple[list[int], int]:
+        """Unbiased speculative rejection sampling (Leviathan et al. / Chen et al.).
+
+        If `draft_probs` is None, each draft token is treated as a point-mass proposal
+        (q(d_j)=1), which still yields the exact target distribution p(x).
+        """
+        if len(draft_tokens) != self.num_speculative:
+            raise ValueError(f"expected {self.num_speculative} draft tokens, got {len(draft_tokens)}")
+        prefix_len = self._length
+        if prefix_len + self.K > self.max_len:
+            raise ValueError(f"cache capacity exceeded (len={prefix_len}, K={self.K}, max_len={self.max_len})")
+
+        seq_in = [confirmed_token] + list(draft_tokens)
+        self._tokens_k[0].copy_(torch.tensor(seq_in, dtype=torch.long, device=self.device), non_blocking=True)
+        self._positions_k[0].copy_(
+            torch.arange(prefix_len, prefix_len + self.K, dtype=torch.long, device=self.device),
+            non_blocking=True,
+        )
+        self._verify_graph.replay()
+        p_all = _logits_to_probs(self._verify_logits, temperature, top_p=top_p, top_k=top_k)  # [K, V]
+
+        accepted = 0
+        bonus_tok = None
+        for j in range(self.num_speculative):
+            d_tok = draft_tokens[j]
+            p_j = p_all[j]
+            p_d = float(p_j[d_tok].item())
+            if draft_probs is None:
+                # Point-mass draft q(d_tok) = 1.0 -> accept with prob p(d_tok)
+                r = float(torch.rand((), device=self.device, generator=generator).item())
+                if r < p_d:
+                    accepted += 1
+                else:
+                    residual = p_j.clone()
+                    residual[d_tok] = 0.0
+                    s = residual.sum()
+                    residual = residual / s if s > 0 else p_j
+                    bonus_tok = _sample_categorical(residual, generator=generator)
+                    break
+            else:
+                q_j = draft_probs[j]
+                q_d = max(float(q_j[d_tok].item()), 1e-12)
+                accept_prob = min(1.0, p_d / q_d)
+                r = float(torch.rand((), device=self.device, generator=generator).item())
+                if r < accept_prob:
+                    accepted += 1
+                else:
+                    residual = torch.clamp(p_j - q_j, min=0.0)
+                    s = residual.sum()
+                    residual = residual / s if s > 0 else p_j
+                    bonus_tok = _sample_categorical(residual, generator=generator)
+                    break
+
+        if bonus_tok is None:
+            # All draft tokens accepted: sample bonus token from p_all[num_speculative]
+            bonus_tok = _sample_categorical(p_all[self.num_speculative], generator=generator)
+
+        emitted = list(draft_tokens[:accepted]) + [bonus_tok]
+        self._set_cache_len(prefix_len + 1 + accepted)
+        return emitted, accepted
+
+    @torch.no_grad()
+    def generate(
+        self,
+        input_ids: torch.Tensor,
+        max_new_tokens: int,
+        eos_token_id: int | None = None,
+        temperature: float = 0.0,
+        top_p: float = 1.0,
+        top_k: int = 0,
+        generator: torch.Generator | None = None,
+    ):
+        """Yield token ids using exact greedy verify (`temperature=0`) or unbiased rejection sampling."""
+        first_logits = self.prefill(input_ids)[0]
+        if temperature > 0.0:
+            first_probs = _logits_to_probs(first_logits, temperature, top_p=top_p, top_k=top_k)
+            first_tok = _sample_categorical(first_probs, generator=generator)
+        else:
+            first_tok = int(first_logits.argmax(-1).item())
         yield first_tok
         if max_new_tokens <= 1 or first_tok == eos_token_id:
             self.last_stats = {"emitted": 1, "verify_steps": 0, "mean_tokens_per_step": 1.0}
@@ -561,12 +688,23 @@ class SpeculativeDecoder:
         while emitted_count < max_new_tokens:
             if self._length + self.K > self.max_len:
                 break
-            if isinstance(self.drafter, (NgramDrafter, ModelDrafter)):
+            draft_probs = None
+            if temperature > 0.0 and isinstance(self.drafter, ModelDrafter):
+                drafts, draft_probs = self.drafter.draft_with_probs(
+                    self.num_speculative, temperature, top_p=top_p, top_k=top_k, generator=generator
+                )
+            elif isinstance(self.drafter, (NgramDrafter, ModelDrafter)):
                 drafts = self.drafter.draft(self.num_speculative)
             else:
                 drafts = self.drafter(cur_tok, self.num_speculative)
 
-            emitted, accepted = self.verify_step(cur_tok, drafts)
+            if temperature > 0.0:
+                emitted, accepted = self.sample_verify_step(
+                    cur_tok, drafts, draft_probs=draft_probs,
+                    temperature=temperature, top_p=top_p, top_k=top_k, generator=generator,
+                )
+            else:
+                emitted, accepted = self.verify_step(cur_tok, drafts)
             verify_steps += 1
             total_accepted += accepted
 

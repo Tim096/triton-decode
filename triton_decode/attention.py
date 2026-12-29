@@ -392,6 +392,17 @@ def attention_forward(module, query, key, value, attention_mask, dropout=0.0, sc
     triton_cache = kwargs.get("triton_cache")
     scale = scaling if scaling is not None else query.shape[-1] ** -0.5
 
+    # Chunked prefill over PagedKVCache (attends to paged prefix + current chunk)
+    if (
+        triton_cache is not None
+        and getattr(triton_cache, "_is_paged_kv_cache", False)
+        and getattr(triton_cache, "_paged_chunked_prefill", False)
+    ):
+        from .paged_cache import paged_chunked_prefill_attention
+        layer = triton_cache.layers[module.layer_idx]
+        out = paged_chunked_prefill_attention(query, layer, triton_cache, scale)
+        return out.transpose(1, 2).contiguous(), None
+
     # Speculative short-query verify path (1 < K <= 16, batch 1)
     if (
         1 < query.shape[2] <= 16
@@ -424,6 +435,20 @@ def attention_forward(module, query, key, value, attention_mask, dropout=0.0, sc
                 scale,
                 layer.k_scales_pool,
                 layer.v_scales_pool,
+            )
+            return out.transpose(1, 2).contiguous(), None
+        if getattr(triton_cache, "_is_int4_static_cache", False):
+            from .int4_cache import decode_attention_int4
+            out = decode_attention_int4(
+                query,
+                layer.k_packed,
+                layer.v_packed,
+                layer.k_scales,
+                layer.k_zeros,
+                layer.v_scales,
+                layer.v_zeros,
+                layer.cumulative_length,
+                scale,
             )
             return out.transpose(1, 2).contiguous(), None
         if getattr(triton_cache, "_is_int8_static_cache", False):

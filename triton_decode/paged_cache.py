@@ -304,8 +304,13 @@ def _paged_partial_int8_kernel(
 
 
 def _choose_paged_blocks_per_split(block_size: int, max_blocks: int) -> int:
-    target = 128 if max_blocks * block_size >= 1024 else 64
-    return max(1, target // block_size)
+    # Keep <= 2-4 blocks per split for block_size=16 so static unrolling stays
+    # register-light and fills all SMs even at short contexts (512..2048).
+    if block_size == 16:
+        return 2
+    if block_size == 32:
+        return 2
+    return 1
 
 
 @torch.library.custom_op("triton_decode::paged_decode_attention_fp", mutates_args=())
@@ -548,3 +553,41 @@ class PagedKVCache(Cache):
         self.slot_mapping = self._full_slot_mapping[:batch_size]
         self.block_tables = self._full_block_tables[:batch_size]
         self.context_lens = self._full_context_lens[:batch_size]
+
+
+def paged_chunked_prefill_attention(
+    query: torch.Tensor,
+    layer: "PagedLayer",
+    cache: "PagedKVCache",
+    scale: float,
+) -> torch.Tensor:
+    """Exact causal SDPA for a chunked prefill segment attending over paged prefix + chunk.
+
+    query: [1, H, Q, D]; total_len = prefix_len + Q tokens already stored in `layer`
+    at physical blocks `cache._prefill_blocks`.
+    """
+    _, H, Q, D = query.shape
+    KV = layer.num_heads
+    total_len = cache._prefill_total_len
+    prefix_len = total_len - Q
+    blks = cache._prefill_blocks  # 1D int64 tensor of physical block ids covering total_len
+    k_g = layer.k_pool.index_select(0, blks)  # [nb, KV, B, D]
+    v_g = layer.v_pool.index_select(0, blks)
+    if layer.kv_dtype == "int8":
+        ks_g = layer.k_scales_pool.index_select(0, blks).to(query.dtype)[..., None]
+        vs_g = layer.v_scales_pool.index_select(0, blks).to(query.dtype)[..., None]
+        k_g = k_g.to(query.dtype) * ks_g
+        v_g = v_g.to(query.dtype) * vs_g
+    # [nb, KV, B, D] -> [1, KV, nb*B, D] -> slice to total_len
+    k_flat = k_g.permute(1, 0, 2, 3).reshape(1, KV, -1, D)[:, :, :total_len, :]
+    v_flat = v_g.permute(1, 0, 2, 3).reshape(1, KV, -1, D)[:, :, :total_len, :]
+    k_rep = k_flat.repeat_interleave(H // KV, dim=1)
+    v_rep = v_flat.repeat_interleave(H // KV, dim=1)
+
+    q_pos = torch.arange(prefix_len, total_len, device=query.device)[:, None]
+    k_pos = torch.arange(total_len, device=query.device)[None, :]
+    causal_mask = (k_pos <= q_pos)[None, None]
+    out = torch.nn.functional.scaled_dot_product_attention(
+        query, k_rep, v_rep, attn_mask=causal_mask, scale=scale
+    )
+    return out

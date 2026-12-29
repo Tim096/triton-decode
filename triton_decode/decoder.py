@@ -4,6 +4,7 @@ import torch
 from transformers import StaticCache
 
 from .attention import NAME, register
+from .int4_cache import Int4StaticCache
 from .int8_cache import Int8StaticCache
 from .paged_cache import PagedKVCache
 
@@ -25,16 +26,19 @@ class Decoder:
     """
 
     def __init__(self, model, max_len, attn_implementation=NAME, kv_cache="fp16"):
-        if kv_cache not in ("fp16", "int8"):
-            raise ValueError(f"kv_cache must be 'fp16' or 'int8', got {kv_cache!r}")
-        if kv_cache == "int8" and attn_implementation != NAME:
-            raise ValueError("kv_cache='int8' requires attn_implementation='triton_decode'")
+        if kv_cache not in ("fp16", "int8", "int4"):
+            raise ValueError(f"kv_cache must be 'fp16', 'int8', or 'int4', got {kv_cache!r}")
+        if kv_cache in ("int8", "int4") and attn_implementation != NAME:
+            raise ValueError(f"kv_cache={kv_cache!r} requires attn_implementation='triton_decode'")
         register()
         model.set_attn_implementation(attn_implementation)
         self.model, self.max_len = model, max_len
         self.attn_implementation = attn_implementation
         self.kv_cache = kv_cache
-        if kv_cache == "int8":
+        if kv_cache == "int4":
+            _check_no_sliding(model)
+            self.cache = Int4StaticCache(config=model.config, max_cache_len=max_len)
+        elif kv_cache == "int8":
             _check_no_sliding(model)
             self.cache = Int8StaticCache(config=model.config, max_cache_len=max_len)
         else:
@@ -186,7 +190,7 @@ class BatchedDecoder:
             return self._graphs[bucket]
 
         self.cache.bind_bucket(bucket)
-        self.cache.slot_mapping.fill_(0)
+        self.cache.slot_mapping.fill_(-1)
         self.cache.block_tables.zero_()
         self.cache.context_lens.fill_(1)
         tokens_view = self._full_tokens[:bucket]
