@@ -180,6 +180,8 @@ class ContinuousBatchEngine:
         ids = prompt_ids.reshape(-1).tolist() if torch.is_tensor(prompt_ids) else list(prompt_ids)
         if len(ids) == 0 or len(ids) >= self.max_seq_len:
             raise ValueError(f"prompt length {len(ids)} must be in 1..{self.max_seq_len - 1}")
+        if self._blocks_needed_for(len(ids)) > self.cache.num_blocks:
+            raise ValueError(f"prompt exceeds paged KV pool capacity (num_blocks={self.cache.num_blocks})")
         req_id = self._next_req_id
         self._next_req_id += 1
         req = Request(
@@ -321,11 +323,14 @@ class ContinuousBatchEngine:
             need_decode = sum(1 for r in self.running if bm.seq_lens[r.req_id] % self.block_size == 0)
             if bm.num_free_blocks >= need_decode:
                 break
-            if len(self.running) <= 1:
+            if len(self.running) == 1 and self.prefilling is None:
                 raise RuntimeError(
                     f"Single request exceeds paged KV pool capacity (num_blocks={bm.num_blocks})"
                 )
             self._preempt_one()
+            if not self.running:
+                # An unfinished prefill still owns blocks. Let it advance before resuming the decoder.
+                return finished_now
 
         # 3. Run one batched CUDA-graph decode step for all running requests
         B = len(self.running)
