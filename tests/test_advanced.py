@@ -203,6 +203,40 @@ def test_continuous_batch_dynamic_and_chunked_prefill(kv_cache):
         assert engine.finished[rid].output_ids == expected[i], f"Mismatch on req {i} ({kv_cache})"
 
 
+def test_chunked_prefill_can_hold_the_last_decode_block():
+    torch.manual_seed(1)
+    cfg = Qwen3Config(
+        vocab_size=256, hidden_size=128, intermediate_size=256,
+        num_hidden_layers=2, num_attention_heads=8, num_key_value_heads=4, head_dim=64,
+    )
+    model = Qwen3ForCausalLM(cfg).to("cuda", torch.float16).eval()
+    engine = ContinuousBatchEngine(
+        model, max_batch_size=2, max_seq_len=128, block_size=16,
+        num_blocks=3, kv_cache="fp16", prefill_chunk_size=16,
+    )
+    prompts = [torch.randint(0, 256, (1, n), device="cuda") for n in (14, 33)]
+    expected = []
+    for p in prompts:
+        rid = engine.add_request(p, 8)
+        expected.append(engine.run_all()[rid].output_ids)
+
+    # A reaches 16 cached tokens as B prefills its first block. B's second
+    # chunk takes the last free block while A is still the only decoder.
+    ids = [engine.add_request(p, 8) for p in prompts]
+    for _ in range(32):
+        if not engine.has_unfinished:
+            break
+        engine.step()
+    assert not engine.has_unfinished
+    assert engine.preemptions > 0
+    assert [engine.finished[rid].output_ids for rid in ids] == expected
+    assert engine.cache.block_manager.num_free_blocks == 3
+
+    with pytest.raises(ValueError, match="KV pool"):
+        engine.add_request([1] * 49, 1)
+    assert not engine.has_unfinished
+
+
 def test_continuous_batch_preemption_under_memory_pressure():
     """Force KV pool exhaustion to verify preemption + recompute preserves exact output and frees all blocks."""
     torch.manual_seed(1)
